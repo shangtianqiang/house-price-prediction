@@ -11,7 +11,7 @@
 
 ## 在线访问
 
-👉 [点击这里访问在线应用](你的Streamlit链接)
+👉 [点击这里访问在线应用](https://house-price-prediction-data.streamlit.app/)
 
 ## 本地运行
 
