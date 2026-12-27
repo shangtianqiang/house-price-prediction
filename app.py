@@ -1,7 +1,7 @@
 import streamlit as st
 
 from dashboard import UI_DIR, show_dashboard
-from house_price_prediction import CATEGORIES, NUMERIC_RANGES, PRICE_MAX, PRICE_MIN, init_model
+from house_price_prediction import CATEGORIES, NUMERIC_RANGES, init_model
 
 st.set_page_config(page_title="房价预测系统", page_icon="🏠", layout="wide")
 
@@ -52,22 +52,12 @@ def read_form():
             '地段': location, '学区等级': school, '距地铁距离': subway}
 
 
-def accuracy_note(m):
-    with st.popover("这个估价有多准", type="tertiary"):
-        st.markdown(f"- 由 XGBoost 模型给出，交叉验证中平均误差 {m['MAE']:.1f} 万元，R² 为 {m['R2']:.3f}\n"
-                    f"- 去掉总价恰好为 {PRICE_MIN:.0f} 万和 {PRICE_MAX:.0f} 万的房屋后，"
-                    f"平均相对误差为 {m['MAPE_未截断样本']:.1%}\n"
-                    f"- 数据中的总价只覆盖 {PRICE_MIN:.0f}～{PRICE_MAX:.0f} 万元，更高或更低的房价无法细分\n"
-                    f"- 数据不含城市、小区和成交时间，仅供学习参考，不能用于真实买卖决策")
-
-
 st.html(f"<style>{(UI_DIR / 'page.css').read_text('utf-8')}</style>")
-model = get_model()
+get_model()
 
 with st.container(key="page"):
     form_col, result_col = st.columns([1, 3])
     with form_col, st.container(key="form"):
         house = read_form()
-        accuracy_note(model.metrics_)
     with result_col:
         show_dashboard(house)

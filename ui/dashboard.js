@@ -33,8 +33,9 @@ function build(root) {
   root.replaceChildren();
   const panel = cls => root.appendChild(div('section', `panel ${cls}`));
   const price = panel('price');
-  const parts = { summary: div('div', 'summary'), number: div('div', 'number'), facts: div('dl', 'facts') };
-  price.append(parts.summary, parts.number, parts.facts);
+  const parts = { summary: div('div', 'summary'), number: div('div', 'number'), facts: div('dl', 'facts'), toggle: div('button', 'toggle') };
+  parts.toggle.type = 'button';
+  price.append(parts.summary, parts.number, parts.facts, parts.toggle);
   for (const [key, cls] of [['market', 'market'], ['breakdown', 'breakdown'], ['whatIf', 'what-if'], ['areaCurve', 'area']]) {
     const box = panel(cls);
     const plot = div('div', 'plot');
@@ -62,7 +63,8 @@ function tooltip(root, tip, node, value, label) {
   node.addEventListener('pointerleave', () => tip.classList.remove('on'));
 }
 
-function drawPrice(parts, data) {
+// 估价下方的明细，点按钮在"估价明细"和"误差说明"之间原地切换
+function drawPrice(parts, data, showAccuracy) {
   const { price, low, high, at_max, at_min } = data.result;
   const number = at_max ? data.max : at_min ? data.min : Math.round(price);
   const unit = at_max ? '万元以上' : at_min ? '万元以下' : '万元';
@@ -76,7 +78,9 @@ function drawPrice(parts, data) {
   const facts = [[outside ? '数据范围' : '90% 可能', range]];
   if (!at_max && !at_min) facts.push(['单价', `${Math.round(price * 1e4 / data.area).toLocaleString('en-US')} 元/㎡`]);
   facts.push(['面积', `${+data.area.toFixed(1)} ㎡，套内 ${Math.round(data.interior)} ㎡`]);
-  parts.facts.replaceChildren(...facts.flatMap(([k, v]) => [div('dt', '', k), div('dd', '', v)]));
+  parts.facts.replaceChildren(...(showAccuracy ? data.accuracy : facts).flatMap(([k, v]) => [div('dt', '', k), div('dd', '', v)]));
+  parts.toggle.textContent = showAccuracy ? '返回估价明细' : '这个估价有多准？';
+  parts.toggle.setAttribute('aria-pressed', String(showAccuracy));
   parts.bar.replaceChildren(div('span', '', data.summary), div('b', '', `${number} ${unit}`));
 }
 
@@ -217,7 +221,7 @@ const CHARTS = { market: drawMarket, breakdown: drawBreakdown, whatIf: drawWhatI
 function render(view, data) {
   const { root, parts } = view;
   parts.tip.classList.remove('on');
-  drawPrice(parts, data);
+  drawPrice(parts, data, view.showAccuracy);
   const hint = (node, value, label, lookup, leave) => {
     if (!lookup) return tooltip(root, parts.tip, node, value, label);
     node.addEventListener('pointermove', event => {
@@ -247,8 +251,12 @@ export default function ({ data, parentElement }) {
   const root = parentElement.querySelector('.dash');
   let view = views.get(root);
   if (!view) {
-    view = { root, parts: build(root), shown: null, frame: 0 };
+    view = { root, parts: build(root), shown: null, frame: 0, showAccuracy: false };
     views.set(root, view);
+    view.parts.toggle.addEventListener('click', () => {
+      view.showAccuracy = !view.showAccuracy;
+      drawPrice(view.parts, view.shown, view.showAccuracy);
+    });
     view.resize = new ResizeObserver(() => view.shown && !view.frame && render(view, view.shown));
     view.resize.observe(root);
   }

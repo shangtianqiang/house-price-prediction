@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import streamlit as st
 
-from house_price_prediction import (CATEGORIES, PRICE_MAX, PRICE_MIN, explain_price, predict_many,
+from house_price_prediction import (CATEGORIES, PRICE_MAX, PRICE_MIN, explain_price, init_model, predict_many,
                                     predict_with_interval, prices_in_location, similar_houses)
 
 UI_DIR = Path(__file__).resolve().parent / 'ui'
@@ -102,6 +102,17 @@ def _area_curve(house, result):
     }
 
 
+def _accuracy():
+    """误差说明，来自交叉验证。"""
+    m = init_model().metrics_
+    return [
+        ['平均误差', f"{m['MAE']:.1f} 万元，R² {m['R2']:.3f}"],
+        ['相对误差', f"{m['MAPE_未截断样本']:.1%}，不计触顶触底"],
+        ['未考虑', '城市、小区和成交时间'],
+        ['用途', '仅供学习，勿用于买卖决策'],
+    ]
+
+
 def build_view(house):
     """单套房屋的全部展示数据，可直接序列化为 JSON。"""
     result = predict_with_interval(house)
@@ -110,6 +121,7 @@ def build_view(house):
         'summary': f"{house['地段']} · {house['户型']} · {house['朝向']}",
         'interior': float(house['套内面积']),
         'result': {k: result[k] for k in ('price', 'low', 'high', 'at_min', 'at_max')},
+        'accuracy': _accuracy(),
         'market': _market(house, result),
         'breakdown': _breakdown(house, result),
         'whatIf': _what_if(house, result),
