@@ -31,7 +31,7 @@ def _market(house, result):
         title = f"比 {share:.0%} 的{house['地段']}房屋贵"
     return {
         'title': title,
-        'note': f"{len(prices):,} 套{house['地段']}房屋的实际总价，浅蓝是这套房子的 90% 预测区间",
+        'note': f"{len(prices):,} 套{house['地段']}模拟房屋的总价，浅蓝是这套房子的 90% 预测区间",
         'bins': np.histogram(inside, edges)[0].tolist(),
         'below': int((prices <= PRICE_MIN).sum()), 'above': int((prices >= PRICE_MAX).sum()),
     }
@@ -84,7 +84,7 @@ def _what_if(house, result):
 
 
 def _area_curve(house, result):
-    """面积与总价的关系，叠加条件相近的真实房屋。"""
+    """面积与总价的关系，叠加数据集中条件相近的房屋。"""
     raw, low, high = predict_many([_with_area(house, a) for a in AREA_GRID])
     price = np.clip(raw, PRICE_MIN, PRICE_MAX)
     area = house['建筑面积']
@@ -93,7 +93,7 @@ def _area_curve(house, result):
     homes = similar_houses(house, 60, match_area=False)
     return {
         'title': f"再大 10 ㎡，约贵 {gain:.0f} 万" if gain >= 1 and area <= 190 else "面积与总价",
-        'note': "灰点是条件相近的真实房屋，蓝线是估价",
+        'note': "灰点是条件相近的模拟房屋，蓝线是估价",
         'curve': [{'area': int(a), 'price': float(p), 'low': float(lo), 'high': float(hi)}
                   for a, p, lo, hi in zip(AREA_GRID, price, low, high)],
         'homes': [{'area': float(h['建筑面积']), 'price': float(h['总价']),
@@ -109,7 +109,7 @@ def _accuracy():
         ['平均误差', f"{m['MAE']:.1f} 万元，R² {m['R2']:.3f}"],
         ['相对误差', f"{m['MAPE_未截断样本']:.1%}，不计触顶触底"],
         ['未考虑', '城市、小区和成交时间'],
-        ['用途', '仅供学习，勿用于买卖决策'],
+        ['注意', '模拟数据，勿用于买卖决策'],
     ]
 
 

@@ -250,7 +250,7 @@ def similar_houses(house_data, n=5, match_area=True):
 
 
 def prices_in_location(location):
-    """同地段全部房屋的实际总价。"""
+    """数据集中同地段全部房屋的总价。"""
     df = _get_data()
     return df.loc[df['地段'] == location, TARGET].to_numpy(float)
 

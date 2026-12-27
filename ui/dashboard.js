@@ -19,7 +19,7 @@ const scale = (d0, d1, r0, r1) => v => r0 + (v - d0) / (d1 - d0) * (r1 - r0);
 const wan = (v, data) => v >= data.max ? `${data.max} 万以上` : v <= data.min ? `${data.min} 万以下` : `${Math.round(v)} 万`;
 const signed = v => `${v >= 0 ? '+' : '−'}${Math.abs(Math.round(v))}`;
 
-// 数值逐帧过渡；长度不同的数组和真实房屋散点直接切换
+// 数值逐帧过渡；长度不同的数组和房屋散点直接切换
 function mix(a, b, t, key) {
   if (key === 'homes') return b;
   if (typeof a === 'number' && typeof b === 'number') return a + (b - a) * t;
