@@ -1,404 +1,341 @@
-# 基于XGBoost的房价预测分析
-import pandas as pd
+"""基于 XGBoost 的房价预测：数据处理、训练、评估与预测接口。
+
+数据集里的总价被截断在 [100, 500] 万元（约 23% 的样本恰好是 100，约 5% 恰好是 500），
+这些样本只说明"真实价格不高于 100 / 不低于 500"。因此模型使用支持删失数据的
+AFT 目标函数（survival:aft），而不是把 100 / 500 当成真实成交价去拟合。
+"""
+import sys
+from pathlib import Path
+
 import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-from sklearn.model_selection import train_test_split, GridSearchCV, cross_val_score
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+import pandas as pd
 import xgboost as xgb
-import warnings
-warnings.filterwarnings('ignore')
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.model_selection import KFold, train_test_split
 
-# 设置中文显示
-plt.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
-plt.rcParams['axes.unicode_minus'] = False
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / 'house_price.xlsx'
+FIGURE_PATH = BASE_DIR / 'house_price_analysis.png'
 
-# 加载房价数据，参数：file_path-Excel文件路径，返回：DataFrame-房价数据
-def load_data(file_path):
-    print("1. 数据加载")
-    
+TARGET = '总价'
+PRICE_MIN, PRICE_MAX = 100.0, 500.0  # 数据集中总价的截断边界（万元）
+
+NUMERIC_FEATURES = ['建筑面积', '套内面积', '得房率', '楼层', '总楼层', '房龄', '距地铁距离']
+
+# 有高低之分的类别按从低到高编码，顺序本身就是模型可用的信息
+ORDINAL_CATEGORIES = {
+    '装修情况': ['毛坯', '简装', '精装', '豪装'],
+    '地段': ['远郊', '近郊', '普通城区', '商圈附近', '核心城区'],
+    '学区等级': ['非学区', '普通学区', '重点学区'],
+}
+# 没有高低之分的类别做独热编码
+NOMINAL_CATEGORIES = {
+    '户型': ['1室1厅', '1室2厅', '2室1厅', '2室2厅', '3室1厅', '3室2厅', '4室1厅', '4室2厅', '5室2厅'],
+    '朝向': ['东向', '南向', '西向', '北向', '东南', '东北', '西南', '西北', '南北通透'],
+}
+# 网页下拉框也从这里取选项，保证界面和训练数据的类别始终一致
+CATEGORIES = {**NOMINAL_CATEGORIES, **ORDINAL_CATEGORIES}
+RAW_FEATURES = NUMERIC_FEATURES + list(CATEGORIES)
+
+# 训练数据的取值范围；树模型无法外推，超出范围的输入直接拒绝
+NUMERIC_RANGES = {
+    '建筑面积': (60.0, 200.0),
+    '套内面积': (42.0, 180.0),
+    '得房率': (0.70, 0.90),
+    '楼层': (1, 33),
+    '总楼层': (6, 33),
+    '房龄': (0, 30),
+    '距地铁距离': (0, 5000),
+}
+
+# 单调约束：其他条件相同时，面积更大、地段更好价格不应更低，房龄更老、离地铁更远不应更高
+MONOTONE = {'建筑面积': 1, '套内面积': 1, '房龄': -1, '距地铁距离': -1,
+            '装修情况': 1, '地段': 1, '学区等级': 1}
+
+# 超参数由训练集上的 5 折交叉验证选出
+PARAMS = {
+    'objective': 'survival:aft',
+    'aft_loss_distribution': 'normal',
+    'aft_loss_distribution_scale': 0.15,
+    'base_score': 200.0,
+    'max_depth': 3,
+    'eta': 0.03,
+    'subsample': 0.8,
+    'colsample_bytree': 0.8,
+    'seed': 42,
+}
+NUM_ROUNDS = 800
+INTERVAL_COVERAGE = 0.90
+
+
+def load_data(file_path=DATA_PATH):
+    """读取数据，并检查必要的列、缺失值和未知类别。"""
     df = pd.read_excel(file_path)
-    print(f"数据加载成功！")
-    print(f"数据形状: {df.shape}")
-    print(f"\n列名: {df.columns.tolist()}")
-    
+    missing = [c for c in RAW_FEATURES + [TARGET] if c not in df.columns]
+    if missing:
+        raise ValueError(f'数据缺少必要的列: {missing}')
+    if df[RAW_FEATURES + [TARGET]].isnull().any().any():
+        raise ValueError('数据存在缺失值，请先处理')
+    for col, allowed in CATEGORIES.items():
+        unknown = set(df[col]) - set(allowed)
+        if unknown:
+            raise ValueError(f'"{col}" 出现未定义的类别: {sorted(unknown)}')
     return df
 
-# 探索性数据分析，参数：df-房价数据DataFrame
-def exploratory_data_analysis(df):
-    print("\n" + "-" * 60)
-    print("2. 探索性数据分析")
-    
-    # 基本统计信息
-    print("\n2.1 基本统计信息")
-    print(df.describe())
-    
-    # 数据类型
-    print("\n2.2 数据类型")
-    print(df.dtypes)
-    
-    # 缺失值检查
-    print("\n2.3 缺失值统计")
-    missing = df.isnull().sum()
-    print(missing[missing > 0] if missing.sum() > 0 else "无缺失值")
-    
-    # 目标变量分布
-    print("\n2.4 目标变量（总价）分布")
-    print(f"均值: {df['总价'].mean():.2f}")
-    print(f"中位数: {df['总价'].median():.2f}")
-    print(f"标准差: {df['总价'].std():.2f}")
-    print(f"最小值: {df['总价'].min():.2f}")
-    print(f"最大值: {df['总价'].max():.2f}")
+
+def build_features(df):
+    """原始字段 -> 模型特征。训练和预测共用，避免两边处理不一致。"""
+    X = df[NUMERIC_FEATURES].astype(float)
+    X['楼层比'] = X['楼层'] / X['总楼层']
+    for col, order in ORDINAL_CATEGORIES.items():
+        X[col] = df[col].map({v: i for i, v in enumerate(order)}).astype(float)
+    for col, values in NOMINAL_CATEGORIES.items():
+        for v in values:
+            X[f'{col}_{v}'] = (df[col] == v).astype(float)
+    return X
 
 
-# 数据预处理：特征编码和标准化，参数：df-原始数据DataFrame，返回：X-处理后的特征，y-目标变量，label_encoders-标签编码器字典，scaler-标准化器，feature_columns-特征列名，numeric_features-数值特征，categorical_features-类别特征
-def preprocess_data(df):
-    print("\n" + "-" * 60)
-    print("3. 数据预处理")
-    
-    # 分离特征和目标变量
-    # 预测目标：总价（万元）
-    y = df['总价'].values
-    
-    # 选择特征（排除总价和单价，因为单价与总价高度相关）
-    feature_columns = ['建筑面积', '套内面积', '得房率', '户型', '朝向', 
-                       '楼层', '总楼层', '房龄', '装修情况', '地段', 
-                       '学区等级', '距地铁距离']
-    X_df = df[feature_columns].copy()
-    
-    print(f"\n选择的特征: {feature_columns}")
-    print(f"特征数量: {len(feature_columns)}")
-    
-    # 识别数值型和类别型特征
-    numeric_features = ['建筑面积', '套内面积', '得房率', '楼层', '总楼层', '房龄', '距地铁距离']
-    categorical_features = ['户型', '朝向', '装修情况', '地段', '学区等级']
-    
-    # 对类别型特征进行标签编码
-    label_encoders = {}
-    for col in categorical_features:
-        le = LabelEncoder()
-        X_df[col] = le.fit_transform(X_df[col].astype(str))
-        label_encoders[col] = le
-        print(f"\n特征 '{col}' 编码映射:")
-        for i, class_name in enumerate(le.classes_):
-            print(f"  {class_name} -> {i}")
-    
-    # 标准化数值特征
-    scaler = StandardScaler()
-    X_df[numeric_features] = scaler.fit_transform(X_df[numeric_features])
-    
-    X = X_df.values
-    
-    print(f"\n预处理完成！")
-    print(f"特征矩阵形状: {X.shape}")
-    print(f"目标变量形状: {y.shape}")
-    
-    return X, y, label_encoders, scaler, feature_columns, numeric_features, categorical_features
+def validate_house(house):
+    """检查单套房屋的输入，返回问题列表（空列表表示通过）。"""
+    missing = [c for c in RAW_FEATURES if c not in house]
+    if missing:
+        return [f'缺少字段: {"、".join(missing)}']
+    errors = []
+    for col, (low, high) in NUMERIC_RANGES.items():
+        if not low <= house[col] <= high:
+            errors.append(f'{col}应在 {low}～{high} 之间，当前为 {house[col]}')
+    for col, allowed in CATEGORIES.items():
+        if house[col] not in allowed:
+            errors.append(f'{col}"{house[col]}"不在可选范围: {"、".join(allowed)}')
+    if errors:
+        return errors
+    if house['楼层'] > house['总楼层']:
+        errors.append(f'所在楼层（{house["楼层"]}）不能高于总楼层（{house["总楼层"]}）')
+    if abs(house['套内面积'] / house['建筑面积'] - house['得房率']) > 0.01:
+        errors.append('套内面积、建筑面积与得房率不一致')
+    return errors
 
-# 训练XGBoost模型，参数：X-特征矩阵，y-目标变量，返回：model-训练好的模型，X_test-测试集特征，y_test-测试集目标，y_pred-预测结果，X_train-训练集特征，y_train-训练集目标
-def train_model(X, y):
-    print("\n" + "-" * 60)
-    print("4. 模型训练")  
-    
-    # 划分训练集和测试集
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42
-    )
-    print(f"\n训练集大小: {X_train.shape[0]}")
-    print(f"测试集大小: {X_test.shape[0]}")
-    
-    # 创建XGBoost回归模型
-    model = xgb.XGBRegressor(
-        n_estimators=100,        # 树的数量
-        max_depth=6,             # 树的最大深度
-        learning_rate=0.1,       # 学习率
-        subsample=0.8,           # 子采样比例
-        colsample_bytree=0.8,    # 列采样比例
-        random_state=42,         # 随机种子
-        objective='reg:squarederror'  # 回归目标函数
-    )
-    
-    print("\n开始训练XGBoost模型...")
-    model.fit(X_train, y_train)
-    print("模型训练完成！")
-    
-    # 预测
-    y_pred = model.predict(X_test)
-    
-    return model, X_test, y_test, y_pred, X_train, y_train
 
-# 模型评估，参数：y_test-真实值，y_pred-预测值，model-训练好的模型，X-特征矩阵，y-目标变量，返回：mse-均方误差，rmse-均方根误差，mae-平均绝对误差，r2-R²分数
-def evaluate_model(y_test, y_pred, model, X, y):
-    print("\n" + "-" * 60)
-    print("5. 模型评估")
-      
-    # 计算评估指标
-    mse = mean_squared_error(y_test, y_pred)
-    rmse = np.sqrt(mse)
-    mae = mean_absolute_error(y_test, y_pred)
-    r2 = r2_score(y_test, y_pred)
-    
-    print(f"\n5.1 回归指标")
-    print(f"均方误差 (MSE): {mse:.4f}")
-    print(f"均方根误差 (RMSE): {rmse:.4f}")
-    print(f"平均绝对误差 (MAE): {mae:.4f}")
-    print(f"R² 分数: {r2:.4f}")
-    
-    # 交叉验证
-    print(f"\n5.2 交叉验证 (5折)")
-    cv_scores = cross_val_score(model, X, y, cv=5, scoring='r2')
-    print(f"R² 分数: {cv_scores}")
-    print(f"平均 R²: {cv_scores.mean():.4f} (+/- {cv_scores.std() * 2:.4f})")
-    
-    return mse, rmse, mae, r2
+class HousePriceModel:
+    """AFT 删失回归模型，附带由交叉验证残差校准的预测区间。"""
 
-# 可视化分析结果，参数：y_test-真实值，y_pred-预测值，model-训练好的模型，feature_columns-特征名称列表，df-原始数据
-def plot_results(y_test, y_pred, model, feature_columns, df):
-    print("\n" + "-" * 60)
-    print("6. 可视化分析")
-      
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    
-    # 1. 预测值 vs 真实值散点图
-    ax1 = axes[0, 0]
-    ax1.scatter(y_test, y_pred, alpha=0.5, edgecolors='none')
-    ax1.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], 
-             'r--', lw=2, label='理想预测线')
-    ax1.set_xlabel('真实房价 (万元)', fontsize=11)
-    ax1.set_ylabel('预测房价 (万元)', fontsize=11)
-    ax1.set_title('预测值 vs 真实值', fontsize=12, fontweight='bold')
-    ax1.legend()
-    ax1.grid(True, alpha=0.3)
-    
-    # 2. 残差分布图
-    ax2 = axes[0, 1]
-    residuals = y_test - y_pred
-    ax2.hist(residuals, bins=50, edgecolor='black', alpha=0.7, color='steelblue')
-    ax2.axvline(x=0, color='r', linestyle='--', linewidth=2)
-    ax2.set_xlabel('残差 (万元)', fontsize=11)
-    ax2.set_ylabel('频数', fontsize=11)
-    ax2.set_title('残差分布', fontsize=12, fontweight='bold')
-    ax2.grid(True, alpha=0.3)
-    
-    # 3. 特征重要性
-    ax3 = axes[1, 0]
-    importance = model.feature_importances_
-    indices = np.argsort(importance)[::-1]
-    
-    ax3.barh(range(len(feature_columns)), importance[indices], color='forestgreen', alpha=0.8)
-    ax3.set_yticks(range(len(feature_columns)))
-    ax3.set_yticklabels([feature_columns[i] for i in indices])
-    ax3.set_xlabel('重要性得分', fontsize=11)
-    ax3.set_title('特征重要性排序', fontsize=12, fontweight='bold')
-    ax3.grid(True, alpha=0.3, axis='x')
-    
-    # 4. 房价分布
-    ax4 = axes[1, 1]
-    ax4.hist(df['总价'], bins=50, edgecolor='black', alpha=0.7, color='coral')
-    ax4.axvline(df['总价'].mean(), color='blue', linestyle='--', 
-                linewidth=2, label=f'均值: {df["总价"].mean():.2f}')
-    ax4.axvline(df['总价'].median(), color='green', linestyle='--', 
-                linewidth=2, label=f'中位数: {df["总价"].median():.2f}')
-    ax4.set_xlabel('房价 (万元)', fontsize=11)
-    ax4.set_ylabel('频数', fontsize=11)
-    ax4.set_title('房价分布', fontsize=12, fontweight='bold')
-    ax4.legend()
-    ax4.grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    plt.savefig('house_price_analysis.png', dpi=150, bbox_inches='tight')
-    print("\n可视化结果已保存至: house_price_analysis.png")
-    plt.show()
+    def fit(self, df, calibrate=True):
+        self.metrics_ = None
+        if calibrate:
+            self._calibrate(df)
+        self.booster_ = self._train(df)
+        return self
 
-# 特征重要性详细分析，参数：model-训练好的模型，feature_columns-特征名称列表
-def feature_importance_analysis(model, feature_columns):
-    print("\n" + "-" * 60)              
-    print("7. 特征重要性详细分析")    
-    
-    importance = model.feature_importances_
-    indices = np.argsort(importance)[::-1]
-    
-    print("\n特征重要性排名:")
-    print("-" * 40)
-    for i, idx in enumerate(indices):
-        print(f"{i+1:2d}. {feature_columns[idx]:12s} : {importance[idx]:.4f}")
+    @staticmethod
+    def _train(df):
+        y = df[TARGET].to_numpy(float)
+        dtrain = xgb.DMatrix(build_features(df))
+        dtrain.set_float_info('label_lower_bound', np.where(y <= PRICE_MIN, 1e-3, y))
+        dtrain.set_float_info('label_upper_bound', np.where(y >= PRICE_MAX, np.inf, y))
+        return xgb.train({**PARAMS, 'monotone_constraints': MONOTONE}, dtrain, NUM_ROUNDS)
 
-# 超参数调优（可选功能），参数：X_train-训练集特征，y_train-训练集目标，返回：best_model-最优模型
-def hyperparameter_tuning(X_train, y_train):
-    print("\n" + "-" * 60)
-    print("8. 超参数调优 (Grid Search)")
-     
-    param_grid = {
-        'n_estimators': [50, 100, 200],
-        'max_depth': [3, 5, 7],
-        'learning_rate': [0.05, 0.1, 0.2],
-        'subsample': [0.8, 1.0]
+    def _calibrate(self, df):
+        """用折外预测估计误差水平和预测区间，避免用训练误差粉饰效果。"""
+        y = df[TARGET].to_numpy(float)
+        raw = np.empty(len(df))
+        for fit_idx, val_idx in KFold(5, shuffle=True, random_state=42).split(df):
+            booster = self._train(df.iloc[fit_idx])
+            raw[val_idx] = booster.predict(xgb.DMatrix(build_features(df.iloc[val_idx])))
+        self.metrics_ = evaluate(y, np.clip(raw, PRICE_MIN, PRICE_MAX))
+        exact = (y > PRICE_MIN) & (y < PRICE_MAX)
+        tail = (1 - INTERVAL_COVERAGE) / 2
+        self.ratio_low_, self.ratio_high_ = np.quantile(y[exact] / raw[exact], [tail, 1 - tail])
+
+    def predict_raw(self, df):
+        """未截断的预测值，可能超出 [100, 500]。"""
+        return self.booster_.predict(xgb.DMatrix(build_features(df)))
+
+    def predict(self, df):
+        return np.clip(self.predict_raw(df), PRICE_MIN, PRICE_MAX)
+
+    def predict_interval(self, df):
+        raw = self.predict_raw(df)
+        return (np.clip(raw * self.ratio_low_, PRICE_MIN, PRICE_MAX),
+                np.clip(raw * self.ratio_high_, PRICE_MIN, PRICE_MAX))
+
+
+def evaluate(y_true, y_pred):
+    """整体指标，以及剔除截断样本后的指标（后者更能反映真实误差）。"""
+    exact = (y_true > PRICE_MIN) & (y_true < PRICE_MAX)
+    ape = np.abs(y_pred - y_true) / y_true
+    return {
+        'RMSE': float(root_mean_squared_error(y_true, y_pred)),
+        'MAE': float(mean_absolute_error(y_true, y_pred)),
+        'MAPE': float(ape.mean()),
+        'R2': float(r2_score(y_true, y_pred)),
+        'RMSE_未截断样本': float(root_mean_squared_error(y_true[exact], y_pred[exact])),
+        'MAPE_未截断样本': float(ape[exact].mean()),
     }
-    
-    print(f"\n参数网格: {param_grid}")
-    print("正在搜索最优参数...")
-    
-    xgb_model = xgb.XGBRegressor(random_state=42, objective='reg:squarederror')
-    grid_search = GridSearchCV(
-        xgb_model, param_grid, 
-        cv=3, scoring='r2', 
-        n_jobs=-1, verbose=1
-    )
-    
-    grid_search.fit(X_train, y_train)
-    
-    print(f"\n最优参数: {grid_search.best_params_}")
-    print(f"最优R²分数: {grid_search.best_score_:.4f}")
-    
-    return grid_search.best_estimator_
-
-# 对单个样本进行预测，参数：model-训练好的模型，sample_data-样本数据字典，label_encoders-标签编码器，scaler-标准化器，numeric_features-数值特征列表，categorical_features-类别特征列表，返回：prediction-预测结果
-def predict_sample(model, sample_data, label_encoders, scaler, 
-                   numeric_features, categorical_features):
-    # 编码类别特征
-    for col in categorical_features:
-        if col in sample_data:
-            le = label_encoders[col]
-            if sample_data[col] in le.classes_:
-                sample_data[col] = le.transform([sample_data[col]])[0]
-            else:
-                sample_data[col] = 0  # 未知类别设为0
-    
-    # 构建特征向量
-    features = []
-    for col in ['建筑面积', '套内面积', '得房率', '户型', '朝向', 
-                '楼层', '总楼层', '房龄', '装修情况', '地段', 
-                '学区等级', '距地铁距离']:
-        features.append(sample_data.get(col, 0))
-    
-    features = np.array(features).reshape(1, -1)
-    
-    # 标准化数值特征
-    numeric_indices = [0, 1, 2, 5, 6, 7, 11]  # 数值特征的索引
-    features[0, numeric_indices] = scaler.transform(features[0, numeric_indices].reshape(1, -1))[0]
-    
-    prediction = model.predict(features)[0]
-    
-    return prediction
 
 
-# ==================== Streamlit应用接口 ====================
+# ==================== 网页调用接口 ====================
 
-# 全局变量，用于缓存模型和预处理器
 _model = None
-_label_encoders = None
-_scaler = None
-_numeric_features = None
-_categorical_features = None
+_data = None
+
+
+def _get_data():
+    global _data
+    if _data is None:
+        _data = load_data()
+    return _data
+
 
 def init_model():
-    """初始化模型（供Streamlit调用）"""
-    global _model, _label_encoders, _scaler, _numeric_features, _categorical_features
-    
-    if _model is not None:
-        return _model, _label_encoders, _scaler
-    
-    # 加载数据
-    df = load_data('house_price.xlsx')
-    
-    # 数据预处理
-    X, y, _label_encoders, _scaler, feature_columns, _numeric_features, _categorical_features = \
-        preprocess_data(df)
-    
-    # 训练模型
-    _model, X_test, y_test, y_pred, X_train, y_train = train_model(X, y)
-    
-    return _model, _label_encoders, _scaler
+    """训练并缓存模型。"""
+    global _model
+    if _model is None:
+        _model = HousePriceModel().fit(_get_data())
+    return _model
+
+
+def predict_with_interval(house_data):
+    """返回 {'price', 'low', 'high', 'at_min', 'at_max'}，价格单位为万元。"""
+    errors = validate_house(house_data)
+    if errors:
+        raise ValueError('；'.join(errors))
+    model = init_model()
+    row = pd.DataFrame([house_data])
+    price = float(model.predict(row)[0])
+    low, high = (float(v[0]) for v in model.predict_interval(row))
+    return {'price': price, 'low': low, 'high': high,
+            'at_min': price <= PRICE_MIN, 'at_max': price >= PRICE_MAX}
 
 
 def predict_house_price(house_data):
-    """
-    预测房价（供Streamlit调用）
-    
-    参数:
-        house_data: dict, 包含房屋信息的字典
-        
-    返回:
-        float: 预测的房价（万元）
-    """
-    global _model, _label_encoders, _scaler, _numeric_features, _categorical_features
-    
-    # 确保模型已初始化
-    if _model is None:
-        init_model()
-    
-    # 使用predict_sample进行预测
-    predicted_price = predict_sample(
-        _model, house_data, _label_encoders, _scaler,
-        _numeric_features, _categorical_features
-    )
-    
-    return predicted_price
+    """预测单套房屋总价（万元）。输入不合法时抛出 ValueError。"""
+    return predict_with_interval(house_data)['price']
 
-# 主函数：执行完整的房价预测流程
+
+# 价格构成里把同一件事的多个特征合并展示
+FACTOR_GROUPS = {
+    '面积': ['建筑面积', '套内面积', '得房率'],
+    '楼层': ['楼层', '总楼层', '楼层比'],
+}
+
+
+def explain_price(house_data):
+    """各因素相对典型房屋使价格上浮或下浮的比例。
+
+    AFT 模型在对数价格上可加，所以各因素的倍数相乘恰好等于预测价（未截断）。
+    返回 (典型房屋价格, Series[因素 -> 涨跌比例])，按影响大小排序。
+    """
+    X = build_features(pd.DataFrame([house_data]))
+    contribs = init_model().booster_.predict(xgb.DMatrix(X), pred_contribs=True)[0]
+    group_of = {f: name for name, fields in FACTOR_GROUPS.items() for f in fields}
+    names = [group_of.get(c, c.split('_')[0]) for c in X.columns]
+    effect = np.exp(pd.Series(contribs[:-1], index=names).groupby(level=0).sum()) - 1
+    return float(np.exp(contribs[-1])), effect.sort_values(key=abs, ascending=False)
+
+
+def similar_houses(house_data, n=5, match_area=True):
+    """数据集中同地段、其他条件最接近的 n 套房屋；match_area=False 时不要求面积接近。"""
+    df = _get_data()
+    pool = df[df['地段'] == house_data['地段']]
+    numeric = ['房龄', '距地铁距离'] + (['建筑面积'] if match_area else [])
+    distance = sum((pool[c] - house_data[c]).abs() / df[c].std() for c in numeric)
+    # 楼层看相对高度：同样是 10 层，在 11 层和 33 层的楼里位置完全不同
+    height = df['楼层'] / df['总楼层']
+    distance += (height[pool.index] - house_data['楼层'] / house_data['总楼层']).abs() / height.std()
+    for c in ['装修情况', '学区等级']:
+        rank = {v: i for i, v in enumerate(ORDINAL_CATEGORIES[c])}
+        distance += (pool[c].map(rank).astype(float) - rank[house_data[c]]).abs() * 0.5
+    distance += (pool['朝向'] != house_data['朝向']) * 0.5
+    return pool.loc[distance.nsmallest(n).index]
+
+
+def prices_in_location(location):
+    """同地段全部房屋的实际总价。"""
+    df = _get_data()
+    return df.loc[df['地段'] == location, TARGET].to_numpy(float)
+
+
+def predict_many(houses):
+    """批量预测，返回 (未截断的估价, 区间下限, 区间上限)。用于作图，不做输入校验。"""
+    df = pd.DataFrame(houses)
+    model = init_model()
+    return (model.predict_raw(df).astype(float), *(v.astype(float) for v in model.predict_interval(df)))
+
+
+# ==================== 命令行分析流程 ====================
+
+def explore(df):
+    print('\n== 数据概览 ==')
+    print(f'样本数: {len(df)}，缺失值: {int(df.isnull().sum().sum())}，重复行: {int(df.duplicated().sum())}')
+    print(df.describe().T.round(2))
+    print(f'总价恰好为 {PRICE_MIN:.0f} 的占比: {(df[TARGET] == PRICE_MIN).mean():.1%}，'
+          f'恰好为 {PRICE_MAX:.0f} 的占比: {(df[TARGET] == PRICE_MAX).mean():.1%}（截断数据）')
+
+
+def feature_importance(model):
+    """按平均增益排序，独热列合并回原始字段。"""
+    gain = pd.Series(model.booster_.get_score(importance_type='total_gain'))
+    gain = gain.groupby(lambda name: name.split('_')[0]).sum()
+    return (gain / gain.sum()).sort_values(ascending=False)
+
+
+def plot_results(y_test, y_pred, importance, df):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    plt.rcParams['font.sans-serif'] = ['PingFang SC', 'Hiragino Sans GB', 'Arial Unicode MS', 'SimHei',
+                                       'Microsoft YaHei', 'Noto Sans CJK SC', 'DejaVu Sans']
+    plt.rcParams['axes.unicode_minus'] = False
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    ax = axes[0, 0]
+    ax.scatter(y_test, y_pred, s=10, alpha=0.4, edgecolors='none')
+    ax.plot([PRICE_MIN, PRICE_MAX], [PRICE_MIN, PRICE_MAX], 'r--', label='理想预测线')
+    ax.set(title='测试集：预测值 vs 真实值', xlabel='真实总价（万元）', ylabel='预测总价（万元）')
+    ax.legend()
+
+    ax = axes[0, 1]
+    ax.hist(y_test - y_pred, bins=50, color='steelblue')
+    ax.axvline(0, color='r', linestyle='--')
+    ax.set(title='测试集残差分布', xlabel='真实值 - 预测值（万元）', ylabel='样本数')
+
+    ax = axes[1, 0]
+    ordered = importance[::-1]
+    ax.barh(ordered.index, ordered.values, color='forestgreen')
+    ax.set(title='特征重要性（总增益占比）', xlabel='占比')
+
+    ax = axes[1, 1]
+    ax.hist(df[TARGET], bins=50, color='coral')
+    ax.set(title='总价分布（两端的尖峰来自截断）', xlabel='总价（万元）', ylabel='样本数')
+
+    fig.tight_layout()
+    fig.savefig(FIGURE_PATH, dpi=150)
+    plt.close(fig)
+    print(f'\n图表已保存: {FIGURE_PATH.name}')
+
+
 def main():
-    print("\n" + "-" * 60)
-    print("       XGBoost 房价预测分析系统")
-      
-    # 1. 加载数据
-    file_path = 'house_price.xlsx'
-    df = load_data(file_path)
-    
-    # 2. 探索性数据分析
-    exploratory_data_analysis(df)
-    
-    # 3. 数据预处理
-    X, y, label_encoders, scaler, feature_columns, numeric_features, categorical_features = \
-        preprocess_data(df)
-    
-    # 4. 训练模型
-    model, X_test, y_test, y_pred, X_train, y_train = train_model(X, y)
-    
-    # 5. 模型评估
-    evaluate_model(y_test, y_pred, model, X, y)
-    
-    # 6. 可视化结果
-    plot_results(y_test, y_pred, model, feature_columns, df)
-    
-    # 7. 特征重要性分析
-    feature_importance_analysis(model, feature_columns)
-    
-    # 8. 超参数调优（可选，取消注释以启用）
-    # best_model = hyperparameter_tuning(X_train, y_train)
-    
-    # 9. 示例预测
-    print("\n" + "-" * 60)
-    print("9. 示例预测")  
-    
-    sample_house = {
-        '建筑面积': 120.0,
-        '套内面积': 100.0,
-        '得房率': 0.83,
-        '户型': '3室2厅',
-        '朝向': '南北',
-        '楼层': 10,
-        '总楼层': 20,
-        '房龄': 5,
-        '装修情况': '精装',
-        '地段': '商圈附近',
-        '学区等级': '重点学区',
-        '距地铁距离': 500
-    }
-    
-    print("\n示例房源信息:")
-    for key, value in sample_house.items():
-        print(f"  {key}: {value}")
-    
-    predicted_price = predict_sample(
-        model, sample_house, label_encoders, scaler,
-        numeric_features, categorical_features
-    )
-    
-    print(f"\n预测房价: {predicted_price:.2f} 万元")
-    
-    print("\n" + "-" * 60)
-    print("       分析完成！")
+    df = load_data()
+    explore(df)
 
-if __name__ == "__main__":
+    train_df, test_df = train_test_split(df, test_size=0.2, random_state=42)
+    model = HousePriceModel().fit(train_df)
+    y_test = test_df[TARGET].to_numpy(float)
+    y_pred = model.predict(test_df)
+
+    print('\n== 模型评估 ==')
+    table = pd.DataFrame({'训练集 5 折交叉验证': model.metrics_, '独立测试集': evaluate(y_test, y_pred)})
+    print(table.round(4))
+    low, high = model.predict_interval(test_df)
+    print(f'{INTERVAL_COVERAGE:.0%} 预测区间在测试集上的实际覆盖率: '
+          f'{((y_test >= low) & (y_test <= high)).mean():.1%}')
+
+    importance = feature_importance(model)
+    print('\n== 特征重要性 ==')
+    print(importance.round(4).to_string())
+    if '--no-plot' not in sys.argv:
+        plot_results(y_test, y_pred, importance, df)
+
+
+if __name__ == '__main__':
     main()

@@ -49,3 +49,7 @@ Thumbs.db
 # *.xlsx
 # *.csv
 # *.db
+
+# Generated files
+house_price_analysis.png
+.pytest_cache/
